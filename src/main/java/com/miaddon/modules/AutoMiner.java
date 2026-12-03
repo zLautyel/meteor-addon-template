@@ -6,36 +6,36 @@ import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.pathing.PathManagers;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.Utils;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.client.option.KeyBinding;
 import net.minecraft.util.math.MathHelper;
 
 /**
- * Módulo "auto-miner": camina, sprinta, gira la cámara y mantiene el click izquierdo
- * simulando las acciones de un jugador.
+ * Módulo "auto-miner": recorre una ruta rectangular A -> B -> C -> D -> A volando,
+ * con la cámara mirando hacia abajo y un autoclicker configurable (como el de Meteor).
+ *
+ * - NO activa el fly ni el sprint: eso lo hace el servidor / el módulo Sprint de Meteor.
+ * - Solo mantiene la tecla W y gira el yaw hacia el siguiente punto.
  */
 public class AutoMiner extends Module {
 
-    /** Direcciones cardinales. "Manual" usa el yaw configurado a mano. */
-    public enum Direccion {
-        Manual(Float.NaN),
-        Sur(0f),
-        Oeste(90f),
-        Norte(180f),
-        Este(-90f);
-
-        public final float yaw;
-
-        Direccion(float yaw) {
-            this.yaw = yaw;
-        }
+    /** Modo de cada botón del autoclicker. */
+    public enum ModoClick {
+        Desactivado, // no hace nada
+        Mantener,    // botón presionado todo el tiempo
+        Pulsar       // un click cada X ticks
     }
+
+    /** Orden de la ruta: A, B, C, D y de vuelta a A. */
+    private static final String[] NOMBRES = {"A", "B", "C", "D", "A"};
 
     // ------------------------------------------------------------------
     // Grupos de ajustes
     // ------------------------------------------------------------------
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
+    private final SettingGroup sgRuta = settings.createGroup("Ruta");
     private final SettingGroup sgCamara = settings.createGroup("Cámara");
+    private final SettingGroup sgClicks = settings.createGroup("Autoclicker");
     private final SettingGroup sgSeguridad = settings.createGroup("Seguridad");
 
     // --- General ---
@@ -45,57 +45,89 @@ public class AutoMiner extends Module {
         .defaultValue(true)
         .build());
 
-    private final Setting<Boolean> sprint = sgGeneral.add(new BoolSetting.Builder()
-        .name("sprint")
-        .description("Corre continuamente (equivalente a doble W). Funciona también volando.")
+    private final Setting<Boolean> usarRuta = sgGeneral.add(new BoolSetting.Builder()
+        .name("usar-ruta")
+        .description("Sigue la ruta A -> B -> C -> D -> A girando el yaw solo. Si está apagado, camina hacia donde mires.")
         .defaultValue(true)
         .build());
 
-    private final Setting<Boolean> clickIzquierdo = sgGeneral.add(new BoolSetting.Builder()
-        .name("click-izquierdo")
-        .description("Mantiene presionado el click izquierdo para picar bloques.")
+    private final Setting<Boolean> repetir = sgGeneral.add(new BoolSetting.Builder()
+        .name("repetir-circuito")
+        .description("Al llegar de nuevo a A, repite el circuito. Si está apagado, se desactiva al terminar.")
+        .defaultValue(true)
+        .visible(usarRuta::get)
+        .build());
+
+    // --- Ruta (solo X y Z; la altura la controlas tú volando) ---
+    private final Setting<Integer> aX = coord("a-x", "Coordenada X del punto A.", 0);
+    private final Setting<Integer> aZ = coord("a-z", "Coordenada Z del punto A.", 0);
+    private final Setting<Integer> bX = coord("b-x", "Coordenada X del punto B.", 20);
+    private final Setting<Integer> bZ = coord("b-z", "Coordenada Z del punto B.", 0);
+    private final Setting<Integer> cX = coord("c-x", "Coordenada X del punto C.", 20);
+    private final Setting<Integer> cZ = coord("c-z", "Coordenada Z del punto C.", 20);
+    private final Setting<Integer> dX = coord("d-x", "Coordenada X del punto D.", 0);
+    private final Setting<Integer> dZ = coord("d-z", "Coordenada Z del punto D.", 20);
+
+    private final Setting<Double> radioLlegada = sgRuta.add(new DoubleSetting.Builder()
+        .name("radio-llegada")
+        .description("A cuántos bloques de un punto se considera que llegaste. Súbelo si vuelas muy rápido.")
+        .defaultValue(1.5)
+        .min(0.3)
+        .sliderRange(0.3, 5)
+        .build());
+
+    private final Setting<Boolean> frenarAlGirar = sgRuta.add(new BoolSetting.Builder()
+        .name("frenar-al-girar")
+        .description("Suelta la W mientras giras en las esquinas, para no pasarte del punto.")
         .defaultValue(true)
         .build());
 
-    // --- Cámara ---
-    private final Setting<Boolean> controlarCamara = sgCamara.add(new BoolSetting.Builder()
-        .name("controlar-camara")
-        .description("Gira la cámara hacia el yaw/pitch objetivo.")
-        .defaultValue(true)
-        .build());
-
-    private final Setting<Direccion> direccion = sgCamara.add(new EnumSetting.Builder<Direccion>()
-        .name("direccion")
-        .description("Dirección cardinal. En 'Manual' se usa el yaw objetivo.")
-        .defaultValue(Direccion.Manual)
-        .visible(controlarCamara::get)
-        .build());
-
-    private final Setting<Double> yawObjetivo = sgCamara.add(new DoubleSetting.Builder()
-        .name("yaw-objetivo")
-        .description("Yaw objetivo (izquierda/derecha).")
-        .defaultValue(0)
-        .range(-180, 180)
-        .sliderRange(-180, 180)
-        .visible(() -> controlarCamara.get() && direccion.get() == Direccion.Manual)
-        .build());
-
-    private final Setting<Double> pitchObjetivo = sgCamara.add(new DoubleSetting.Builder()
-        .name("pitch-objetivo")
-        .description("Pitch objetivo (arriba/abajo). 0 = horizonte, 90 = abajo.")
-        .defaultValue(0)
-        .range(-90, 90)
-        .sliderRange(-90, 90)
-        .visible(controlarCamara::get)
+    // --- Cámara (solo hacia abajo) ---
+    private final Setting<Double> pitchAbajo = sgCamara.add(new DoubleSetting.Builder()
+        .name("pitch-abajo")
+        .description("Inclinación hacia abajo. 90 = mirando directo al suelo, 0 = horizonte.")
+        .defaultValue(90)
+        .range(0, 90)
+        .sliderRange(0, 90)
         .build());
 
     private final Setting<Double> velocidadRotacion = sgCamara.add(new DoubleSetting.Builder()
         .name("velocidad-rotacion")
         .description("Grados máximos que gira la cámara por tick (rotación suave).")
-        .defaultValue(6)
+        .defaultValue(10)
         .min(0.5)
         .sliderRange(0.5, 45)
-        .visible(controlarCamara::get)
+        .build());
+
+    // --- Autoclicker (igual que el de Meteor) ---
+    private final Setting<ModoClick> modoIzq = sgClicks.add(new EnumSetting.Builder<ModoClick>()
+        .name("click-izquierdo")
+        .description("Modo del click izquierdo: Mantener (presionado) o Pulsar (un click cada X ticks).")
+        .defaultValue(ModoClick.Mantener)
+        .build());
+
+    private final Setting<Integer> retardoIzq = sgClicks.add(new IntSetting.Builder()
+        .name("retardo-izquierdo")
+        .description("Ticks entre cada click izquierdo (20 ticks = 1 segundo).")
+        .defaultValue(10)
+        .min(0)
+        .sliderMax(60)
+        .visible(() -> modoIzq.get() == ModoClick.Pulsar)
+        .build());
+
+    private final Setting<ModoClick> modoDer = sgClicks.add(new EnumSetting.Builder<ModoClick>()
+        .name("click-derecho")
+        .description("Modo del click derecho: Mantener (presionado) o Pulsar (un click cada X ticks).")
+        .defaultValue(ModoClick.Desactivado)
+        .build());
+
+    private final Setting<Integer> retardoDer = sgClicks.add(new IntSetting.Builder()
+        .name("retardo-derecho")
+        .description("Ticks entre cada click derecho (20 ticks = 1 segundo).")
+        .defaultValue(10)
+        .min(0)
+        .sliderMax(60)
+        .visible(() -> modoDer.get() == ModoClick.Pulsar)
         .build());
 
     // --- Seguridad ---
@@ -122,16 +154,40 @@ public class AutoMiner extends Module {
 
     private final Setting<Boolean> pausarConBaritone = sgSeguridad.add(new BoolSetting.Builder()
         .name("pausar-con-baritone")
-        .description("Se pausa mientras Baritone esté moviéndote, para no chocar con él.")
+        .description("Se pausa (suelta todo) mientras Baritone esté moviéndote, para no chocar con él.")
         .defaultValue(true)
         .build());
 
-    /** Evita soltar las teclas en cada tick mientras estamos pausados por Baritone. */
+    // ------------------------------------------------------------------
+    // Estado interno
+    // ------------------------------------------------------------------
     private boolean pausadoPorBaritone = false;
+
+    /** Índice del punto objetivo: 0 = ir a A, 1 = B, 2 = C, 3 = D, 4 = volver a A. */
+    private int indice = 0;
+    /** Punto desde el que sale el tramo actual (para detectar si nos pasamos). */
+    private double prevX, prevZ;
+    /** Yaw hacia el que hay que mirar para llegar al punto objetivo. */
+    private float yawRuta = 0f;
+
+    // Estado del autoclicker
+    private int temporizadorIzq = 0, temporizadorDer = 0;
+    private boolean sosteniendoIzq = false, sosteniendoDer = false;
 
     public AutoMiner() {
         super(AutoMinerAddon.CATEGORY, "auto-miner",
-            "Mina automáticamente: camina, sprinta, controla la cámara y pica bloques.");
+            "Recorre una ruta rectangular volando, mirando hacia abajo, con autoclicker.");
+    }
+
+    /** Crea un ajuste de coordenada entera en el grupo "Ruta". */
+    private Setting<Integer> coord(String nombre, String descripcion, int valorPorDefecto) {
+        return sgRuta.add(new IntSetting.Builder()
+            .name(nombre)
+            .description(descripcion)
+            .defaultValue(valorPorDefecto)
+            .range(-30000000, 30000000)
+            .sliderRange(-500, 500)
+            .build());
     }
 
     // ------------------------------------------------------------------
@@ -140,13 +196,27 @@ public class AutoMiner extends Module {
     @Override
     public void onActivate() {
         pausadoPorBaritone = false;
+        indice = 0; // primero se va a A, luego B, C, D y A
+        temporizadorIzq = 0;
+        temporizadorDer = 0;
+        if (mc.player != null) {
+            prevX = mc.player.getX();
+            prevZ = mc.player.getZ();
+            yawRuta = mc.player.getYaw();
+        }
     }
 
     @Override
     public void onDeactivate() {
-        // Muy importante: soltar todas las teclas para que no quede nada trabado
-        soltarTeclas();
+        // Muy importante: soltar todo para que no quede nada trabado
+        soltarTodo();
         pausadoPorBaritone = false;
+    }
+
+    /** Se muestra junto al nombre del módulo en el HUD: el punto al que va. */
+    @Override
+    public String getInfoString() {
+        return usarRuta.get() ? "-> " + NOMBRES[Math.min(indice, NOMBRES.length - 1)] : null;
     }
 
     // ------------------------------------------------------------------
@@ -168,73 +238,163 @@ public class AutoMiner extends Module {
             return;
         }
 
-        // Compatibilidad con Baritone: si está pathfinding, nos hacemos a un lado
+        // Compatibilidad con Baritone: si está pathfinding, soltamos todo y nos quedamos quietos
         if (pausarConBaritone.get() && PathManagers.get().isPathing()) {
             if (!pausadoPorBaritone) {
-                soltarTeclas(); // solo una vez al entrar en pausa
+                soltarTodo(); // solo una vez al entrar en pausa
                 pausadoPorBaritone = true;
             }
             return;
         }
         pausadoPorBaritone = false;
 
-        // Si hay una pantalla abierta (inventario, chat...), no mantener acciones
+        // Con una pantalla abierta (inventario, chat...) no caminamos.
+        // Los clicks en modo "Mantener" se siguen presionando (Minecraft los suelta al abrir la pantalla).
         if (mc.currentScreen != null) {
-            soltarTeclas();
+            mc.options.forwardKey.setPressed(false);
+            gestionarClicks();
             return;
         }
 
-        // 1) Cámara
-        if (controlarCamara.get()) actualizarCamara();
-
-        // 2) Caminar (W)
-        mc.options.forwardKey.setPressed(caminar.get());
-
-        // 3) Sprint (usa la tecla de sprint; funciona también con vuelo creativo)
-        if (sprint.get() && caminar.get()) {
-            if (!mc.options.sprintKey.isPressed()) mc.options.sprintKey.setPressed(true);
-        } else if (mc.options.sprintKey.isPressed()) {
-            mc.options.sprintKey.setPressed(false);
-        }
-
-        // 4) Click izquierdo (romper bloques)
-        mc.options.attackKey.setPressed(clickIzquierdo.get());
-    }
-
-    // ------------------------------------------------------------------
-    // Utilidades
-    // ------------------------------------------------------------------
-
-    /** Yaw objetivo según el modo: cardinal o manual. */
-    private float yawFinal() {
-        Direccion d = direccion.get();
-        return d == Direccion.Manual ? yawObjetivo.get().floatValue() : d.yaw;
-    }
-
-    /** Gira suavemente la cámara hacia el yaw/pitch objetivo, limitando los grados por tick. */
-    private void actualizarCamara() {
+        boolean avanzar = caminar.get();
         float vel = velocidadRotacion.get().floatValue();
 
-        // wrapDegrees toma siempre el camino más corto (evita giros de 360°)
-        float difYaw = MathHelper.wrapDegrees(yawFinal() - mc.player.getYaw());
-        float nuevoYaw = mc.player.getYaw() + MathHelper.clamp(difYaw, -vel, vel);
+        // 1) Ruta: calcular hacia dónde mirar y girar el yaw suavemente
+        if (usarRuta.get()) {
+            if (!actualizarRuta()) {
+                info("Ruta completada.");
+                toggle();
+                return;
+            }
+            float yawActual = mc.player.getYaw();
+            // wrapDegrees toma siempre el camino más corto (evita giros de 360°)
+            float dif = MathHelper.wrapDegrees(yawRuta - yawActual);
+            mc.player.setYaw(yawActual + MathHelper.clamp(dif, -vel, vel));
 
-        float difPitch = pitchObjetivo.get().floatValue() - mc.player.getPitch();
+            // Si aún estamos girando mucho (esquina), soltar W para no pasarnos
+            if (frenarAlGirar.get() && Math.abs(dif) > 25f) avanzar = false;
+        }
+
+        // 2) Cámara: siempre hacia abajo
+        float difPitch = pitchAbajo.get().floatValue() - mc.player.getPitch();
         float nuevoPitch = mc.player.getPitch() + MathHelper.clamp(difPitch, -vel, vel);
-
-        mc.player.setYaw(nuevoYaw);
         mc.player.setPitch(MathHelper.clamp(nuevoPitch, -90f, 90f));
+
+        // 3) Caminar (W)
+        mc.options.forwardKey.setPressed(avanzar);
+
+        // 4) Autoclicker
+        gestionarClicks();
+    }
+
+    // ------------------------------------------------------------------
+    // Ruta
+    // ------------------------------------------------------------------
+
+    /** Coordenadas (x, z) del punto de la ruta con ese índice: A, B, C, D, A. */
+    private double[] puntoObjetivo(int i) {
+        return switch (i) {
+            case 1 -> new double[]{bX.get() + 0.5, bZ.get() + 0.5};
+            case 2 -> new double[]{cX.get() + 0.5, cZ.get() + 0.5};
+            case 3 -> new double[]{dX.get() + 0.5, dZ.get() + 0.5};
+            default -> new double[]{aX.get() + 0.5, aZ.get() + 0.5}; // 0 y 4 = A
+        };
+    }
+
+    /**
+     * Avanza al siguiente punto si ya llegamos (o nos pasamos) y calcula el yaw hacia el objetivo.
+     * Devuelve false si la ruta terminó (y "repetir-circuito" está apagado).
+     */
+    private boolean actualizarRuta() {
+        double px = mc.player.getX();
+        double pz = mc.player.getZ();
+
+        // Máximo 5 avances por tick por seguridad (por si hay puntos repetidos)
+        for (int i = 0; i < NOMBRES.length; i++) {
+            double[] obj = puntoObjetivo(indice);
+            double dx = obj[0] - px;
+            double dz = obj[1] - pz;
+            double sx = obj[0] - prevX; // dirección del tramo
+            double sz = obj[1] - prevZ;
+
+            boolean llegado = Math.hypot(dx, dz) <= radioLlegada.get();
+            // "Pasado": el objetivo quedó detrás nuestro respecto a la dirección del tramo
+            boolean pasado = (sx * sx + sz * sz) > 1.0E-6 && (dx * sx + dz * sz) <= 0;
+
+            if (!llegado && !pasado) {
+                // Yaw de Minecraft: sur = 0, oeste = 90, norte = 180, este = -90
+                yawRuta = (float) Math.toDegrees(Math.atan2(-dx, dz));
+                return true;
+            }
+
+            // Punto alcanzado: el siguiente tramo sale desde este punto
+            prevX = obj[0];
+            prevZ = obj[1];
+            indice++;
+            if (indice >= NOMBRES.length) {
+                if (repetir.get()) indice = 1; // vuelve a B (ya estamos en A)
+                else return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Autoclicker
+    // ------------------------------------------------------------------
+    private void gestionarClicks() {
+        // Click izquierdo
+        switch (modoIzq.get()) {
+            case Mantener -> {
+                mc.options.attackKey.setPressed(true);
+                sosteniendoIzq = true;
+            }
+            case Pulsar -> {
+                liberarIzq();
+                if (mc.currentScreen == null && ++temporizadorIzq > retardoIzq.get()) {
+                    Utils.leftClick();
+                    temporizadorIzq = 0;
+                }
+            }
+            case Desactivado -> liberarIzq();
+        }
+
+        // Click derecho
+        switch (modoDer.get()) {
+            case Mantener -> {
+                mc.options.useKey.setPressed(true);
+                sosteniendoDer = true;
+            }
+            case Pulsar -> {
+                liberarDer();
+                if (mc.currentScreen == null && ++temporizadorDer > retardoDer.get()) {
+                    Utils.rightClick();
+                    temporizadorDer = 0;
+                }
+            }
+            case Desactivado -> liberarDer();
+        }
+    }
+
+    private void liberarIzq() {
+        if (sosteniendoIzq) {
+            mc.options.attackKey.setPressed(false);
+            sosteniendoIzq = false;
+        }
+    }
+
+    private void liberarDer() {
+        if (sosteniendoDer) {
+            mc.options.useKey.setPressed(false);
+            sosteniendoDer = false;
+        }
     }
 
     /** Suelta todas las teclas que controla este módulo. */
-    private void soltarTeclas() {
+    private void soltarTodo() {
         if (mc.options == null) return;
-        soltar(mc.options.forwardKey);
-        soltar(mc.options.sprintKey);
-        soltar(mc.options.attackKey);
-    }
-
-    private void soltar(KeyBinding tecla) {
-        if (tecla.isPressed()) tecla.setPressed(false);
+        mc.options.forwardKey.setPressed(false);
+        liberarIzq();
+        liberarDer();
     }
 }
