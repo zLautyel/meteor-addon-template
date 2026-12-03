@@ -1,36 +1,17 @@
 {
   "schemaVersion": 1,
-  "id": "addon-template",
+  "id": "auto-miner-addon",
   "version": "${version}",
-  "name": "Addon Template",
-  "description": "An addon template for Meteor Client addons.",
-  "authors": [
-    "seasnail"
-  ],
-  "contact": {
-    "sources": "https://github.com/MeteorDevelopment/meteor-addon-template"
-  },
-  "icon": "assets/template/icon.png",
+  "name": "AutoMiner Addon",
+  "description": "Addon de Meteor Client que mina automáticamente: camina, sprinta, controla la cámara y pica.",
+  "authors": ["TuNombre"],
   "environment": "client",
   "entrypoints": {
-    "meteor": [
-      "com.example.addon.AddonTemplate"
-    ]
-  },
-  "mixins": [
-    "addon-template.mixins.json"
-  ],
-  "custom": {
-    "meteor-client:color": "225,25,25",
-    "modmenu": {
-      "parent": {
-        "id": "meteor-client"
-      }
-    }
+    "meteor": ["com.miaddon.AutoMinerAddon"]
   },
   "depends": {
-    "java": ">=${jdk_version}",
-    "minecraft": "${minecraft_version}",
-    "meteor-client": "*"
+    "minecraft": ["1.21.11"],
+    "meteor-client": "*",
+    "java": ">=21"
   }
 }
